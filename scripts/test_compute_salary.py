@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""compute_salary.py 的单元测试。运行：python3 -m unittest discover -s <dir> -v"""
+import unittest
+import sys
+import os
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from compute_salary import (
+    income_tax,
+    accrual_payroll,
+    headcount,
+    per_capita,
+    parse_ratio,
+    compute_period,
+    compute_trend,
+    Period,
+    Options,
+    run,
+)
+
+
+class TestIncomeTax(unittest.TestCase):
+    def test_zero_and_negative(self):
+        self.assertEqual(income_tax(0), 0)
+        self.assertEqual(income_tax(-5000), 0)
+
+    def test_bracket_boundaries(self):
+        # 36000 边界：本级 3% = 1080；下一级 10%-2520 = 1080，应连续
+        self.assertAlmostEqual(income_tax(36000), 1080, places=2)
+        self.assertAlmostEqual(income_tax(36000.01), 1080.001, places=2)
+        # 144000 边界：10%-2520 = 11880；20%-16920 = 11880
+        self.assertAlmostEqual(income_tax(144000), 11880, places=2)
+        # 300000 边界：20%-16920 = 43080；25%-31920 = 43080
+        self.assertAlmostEqual(income_tax(300000), 43080, places=2)
+
+    def test_top_bracket(self):
+        # 100 万应纳税所得额：45%-181920 = 268080
+        self.assertAlmostEqual(income_tax(1_000_000), 268080, places=2)
+
+
+class TestAccrualPayroll(unittest.TestCase):
+    def test_basic(self):
+        self.assertEqual(accrual_payroll(100, 10, 15), 105)
+
+    def test_without_payable(self):
+        self.assertEqual(accrual_payroll(100), 100)
+
+    def test_decrease_in_payable(self):
+        # 期末少于期初，说明今年发放了往年的计提，要扣回
+        self.assertEqual(accrual_payroll(100, 20, 15), 95)
+
+    def test_none_cash_raises(self):
+        with self.assertRaises(ValueError):
+            accrual_payroll(None)
+
+
+class TestHeadcount(unittest.TestCase):
+    def test_average(self):
+        self.assertEqual(headcount(100, 120), 110)
+
+    def test_single_point(self):
+        self.assertEqual(headcount(None, 100), 100)
+        self.assertEqual(headcount(100, None), 100)
+
+    def test_missing_raises(self):
+        with self.assertRaises(ValueError):
+            headcount(None, None)
+
+
+class TestPerCapita(unittest.TestCase):
+    def test_normal(self):
+        self.assertEqual(per_capita(1000, 100), 10)
+
+    def test_zero_headcount_raises(self):
+        with self.assertRaises(ValueError):
+            per_capita(1000, 0)
+
+    def test_negative_headcount_raises(self):
+        with self.assertRaises(ValueError):
+            per_capita(1000, -5)
+
+
+class TestParseRatio(unittest.TestCase):
+    def test_percent_string(self):
+        self.assertEqual(parse_ratio("18%", 1000), 180)
+
+    def test_absolute_amount(self):
+        self.assertEqual(parse_ratio(180, 1000), 180)
+
+    def test_none(self):
+        self.assertIsNone(parse_ratio(None, 1000))
+
+
+class TestComputePeriod(unittest.TestCase):
+    def base(self, **kw):
+        d = dict(
+            year=2024,
+            cash_paid_to_employees=1000,
+            payable_begin=100,
+            payable_end=120,
+            headcount_begin=1000,
+            headcount_end=1100,
+        )
+        d.update(kw)
+        return Period(**d)
+
+    def test_full_confidence(self):
+        r = compute_period(self.base(), Options())
+        self.assertEqual(r["confidence"], "high")
+        self.assertEqual(r["payroll_total"], 1020)
+        self.assertEqual(r["headcount"], 1050)
+        self.assertAlmostEqual(r["per_capita_cost"], 1020 / 1050)
+
+    def test_pretax_and_net(self):
+        r = compute_period(self.base(employer_si_hf="20%"), Options())
+        self.assertAlmostEqual(r["employer_si_hf"], 204)
+        self.assertAlmostEqual(r["pretax_wage_pool"], 816)
+        self.assertIn("per_capita_pretax", r)
+        self.assertLess(r["per_capita_net"], r["per_capita_pretax"])
+
+    def test_assumed_employer_ratio_warns(self):
+        r = compute_period(self.base(), Options(assume_employer_ratio=0.18))
+        self.assertTrue(any("估算" in w for w in r["warnings"]))
+
+    def test_missing_payable_low_confidence(self):
+        p = Period(cash_paid_to_employees=1000, headcount_end=1000)
+        r = compute_period(p, Options())
+        self.assertEqual(r["confidence"], "low")
+        self.assertTrue(any("应付职工薪酬" in w for w in r["warnings"]))
+
+    def test_headcount_jump_warns(self):
+        p = self.base(headcount_begin=1000, headcount_end=1600)
+        r = compute_period(p, Options())
+        self.assertTrue(any("并表" in w for w in r["warnings"]))
+
+    def test_negative_profit(self):
+        p = self.base(net_profit=-50)
+        r = compute_period(p, Options())
+        self.assertNotIn("cost_to_profit", r)
+        self.assertTrue(any("净利润为负" in w for w in r["warnings"]))
+
+    def test_profit_metrics(self):
+        p = self.base(net_profit=525)
+        r = compute_period(p, Options())
+        self.assertAlmostEqual(r["profit_per_capita"], 0.5)
+        self.assertAlmostEqual(r["cost_to_profit"], (1020 / 1050) / 0.5)
+
+    def test_exclude_executives(self):
+        p = self.base(exec_pay=20, exec_count=10)
+        r = compute_period(p, Options())
+        self.assertAlmostEqual(r["ordinary_per_capita_cost"], (1020 - 20) / (1050 - 10))
+
+    def test_unit_sanity_warning(self):
+        # 用万元口径却填了元的量级，应提示
+        p = self.base(cash_paid_to_employees=1_000_000_000,
+                      payable_begin=0, payable_end=0)
+        r = compute_period(p, Options(unit="wan"))
+        self.assertTrue(any("单位" in w for w in r["warnings"]))
+
+    def test_zero_headcount_raises(self):
+        p = Period(cash_paid_to_employees=1000, headcount_end=0)
+        with self.assertRaises(ValueError):
+            compute_period(p, Options())
+
+
+class TestTrend(unittest.TestCase):
+    def test_cagr(self):
+        res = [
+            {"year": 2022, "per_capita_cost": 100.0},
+            {"year": 2024, "per_capita_cost": 121.0},
+        ]
+        t = compute_trend(res)
+        self.assertEqual(t["span"], "2022-2024")
+        self.assertAlmostEqual(t["cagr"], 0.1, places=4)
+        self.assertAlmostEqual(t["change"], 0.21, places=4)
+
+    def test_single_point_returns_empty(self):
+        self.assertEqual(compute_trend([{"year": 2024, "per_capita_cost": 100.0}]), {})
+
+
+class TestRunEndToEnd(unittest.TestCase):
+    def test_two_periods(self):
+        cfg = {
+            "company": "测试",
+            "unit": "wan",
+            "assume_employer_ratio": 0.18,
+            "periods": [
+                {"year": 2023, "cash_paid_to_employees": 180.0,
+                 "payable_begin": 12.0, "payable_end": 14.0,
+                 "headcount_begin": 9200, "headcount_end": 9400},
+                {"year": 2024, "cash_paid_to_employees": 196.0,
+                 "payable_begin": 14.0, "payable_end": 16.0,
+                 "headcount_begin": 9400, "headcount_end": 9800},
+            ],
+        }
+        out = run(cfg)
+        self.assertEqual(len(out["results"]), 2)
+        self.assertGreater(out["results"][1]["per_capita_cost"],
+                           out["results"][0]["per_capita_cost"])
+        self.assertIn("cagr", out["trend"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
